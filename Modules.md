@@ -27,12 +27,13 @@ epubr(.exe)  ──  window, drawing, fonts, screens, keyboard and mouse
    │
    │  asks the loader for "the store", "the layout", "a book format", "the search site" ...
    ▼
-modules/                       each file is one module, found and checked at start
-   epubr_platform_linux.so     operating system: dialogs, open a link, folders, crash hook
-   epubr_store_sqlite.so       the library database
-   epubr_format_epub.so        opens EPUB books and turns chapters into blocks
-   epubr_layout_basic.so       blocks to positioned lines
-   epubr_search_ecosia.so      "Search online" for a word
+epubr(.exe)                    core libraries sit next to the program: epubr cannot run without them
+epubr_platform_linux.so          operating system: dialogs, open a link, folders, crash hook
+epubr_store_sqlite.so            the library database
+epubr_format_epub.so             opens EPUB books and turns chapters into blocks
+epubr_layout_basic.so            blocks to positioned lines
+modules/                         optional modules, including your own
+   epubr_search_ecosia.so        "Search online" for a word
    ...
 ```
 
@@ -45,7 +46,7 @@ the program starts without it. 5. The program checks that the required modules a
 **While running**, the screens talk to small C++ adapters (`src/modules/*_adapter.cpp`) that implement the program's own
 interfaces (`db.h`, `epub.h`, `layout.h`, `dialog.h`) on top of the module tables. The screens never see the C structs.
 
-**Shutdown.** When the program exits, every accepted module's optional `shutdown` function is called once, newest first.
+**Shutdown.** When the program exits, every accepted module's `shutdown_checked` (or `shutdown`) function is called once, newest first.
 This also happens when start-up stops half way and for `epubr --modules-info`.
 
 Two rules make this safe across a library boundary:
@@ -55,6 +56,9 @@ Two rules make this safe across a library boundary:
 * **Memory is freed by whoever allocated it.** A module that hands out a buffer also exports the function that frees it.
 
 ## The kinds of modules
+
+"Core libraries" and "modules" use the same interface. The only difference is where they are installed: a folder under
+`modules_src/` whose `module.mk` says `MOD_CORE := yes` goes next to the program, everything else into `modules/`.
 
 | Kind | Job | Required? | Included |
 |---|---|---|---|
@@ -73,8 +77,8 @@ The order is the same on Windows and Linux, and the **first folder that has a fi
 | # | Origin | Modules (`epubr_<name>.dll/.so`) | Bundled themes and fonts |
 |---|---|---|---|
 | 1 | `override` | the folder in `EPUBR_MODULE_DIR` | `EPUBR_RESOURCE_DIR/themes`, `EPUBR_RESOURCE_DIR/fonts` |
-| 2 | `local` | `modules/` next to the program | `themes/`, `fonts/`, `assets/themes`, `assets/fonts` next to the program or in the source tree |
-| 3 | `user` | Windows `%LOCALAPPDATA%\epubr\modules`; Linux `$XDG_DATA_HOME/epubr/modules` or `~/.local/share/epubr/modules` | the same folder with `themes` / `fonts` |
+| 2 | `local` | the program folder, then `modules/` in it | `themes/`, `fonts/`, `assets/themes`, `assets/fonts` next to the program or in the source tree |
+| 3 | `user` | the folder and its `modules/`: Windows `%LOCALAPPDATA%\epubr\modules`; Linux `$XDG_DATA_HOME/epubr/modules` or `~/.local/share/epubr/modules` | the same folder with `themes` / `fonts` |
 | 4 | `system` | Windows `%ProgramFiles%\epubr\modules`; Linux `/usr/local/share/epubr/modules`, `/usr/share/epubr/modules` | the same folders |
 
 What this gives you:
@@ -91,19 +95,19 @@ What this gives you:
   Windows the DLL search path is restricted to the application and system folders.
 
 **Your own modules.** Search and format modules may also be put in `<settings folder>/modules` (`%APPDATA%\epubr\modules`,
-`~/.config/epubr/modules`). Because a module is native code with the same rights as the program, that folder is **ignored until
-you create an empty file called `allow_user_modules`** in the settings folder (`EPUBR_USER_MODULES=1` does the same for one run).
-Platform, store and layout modules are never accepted from there.
+`~/.config/epubr/modules`). That folder is ignored until you create an empty file called `allow_user_modules` in the settings
+folder (`EPUBR_USER_MODULES=1` does the same for one run). Platform, store and layout modules are never accepted from there.
 
-`epubr --modules-info` prints what was loaded, where each module came from and notes about candidates that were not used:
+### Approval of modules
 
-```
-epubr 14.5.1, module interface 1.0
-modules: /home/me/epubr/modules
-  platform  platform_linux  v1  build 14.5.1  /home/me/epubr/modules/epubr_platform_linux.so  [local]
-  format    format_epub     v1  build 14.5.1  /home/me/epubr/modules/epubr_format_epub.so     [local]
-  ...
-```
+`make` and the installers write an `epubr.manifest` with the checksum of every file they ship, one in the program folder and
+one in `modules/`. A file that is not listed (your own module), has changed, or comes from another version is **not opened**
+until you approve it: load once, load and remember, remove, or exit. A remembered choice covers that exact file only.
+`--modules-info` never asks and never loads such a file. The record is not a signature: whoever can write to the folder can
+rewrite it. The platform library shows the dialog, so it is loaded even when it does not match.
+
+Installing, repairing, upgrading, rolling back and uninstalling only touch files epubr installed. Modules, themes and fonts
+you added are kept. A shipped file that you edited counts as epubr's and is replaced, so save your version under a new name.
 
 ## Building
 
@@ -151,11 +155,14 @@ Other facts about the build:
 
 ### A search module, step by step
 
-A search module is the smallest kind: it turns the selected word into a web address.
+A search module is the smallest kind: it turns the selected word into a web address. This example also shows the optional
+parts of the descriptor: `init`, `shutdown_checked` and a dependency.
 
 1. **Create the folder** `modules_src/search_example/` and the file `search_example.cpp`:
 
 ```cpp
+#include <string>
+
 #include "../common/strout.h"      // put(): copy a string into the caller's buffer
 #include "../common/urlenc.h"      // urlenc::query(): percent-encode a query
 #include "epubr/mod_search.h"
@@ -163,12 +170,20 @@ A search module is the smallest kind: it turns the selected word into a web addr
 
 namespace {
 
-// Writes the address for `term` (already cleaned, UTF-8) into out and returns the length it needs, like snprintf.
-// Return 0 for "nothing to search".
+// Writes the address for `term` into out and returns the length it needs, like snprintf. 0 = nothing to search.
 size_t buildUrl(const char* term, char* out, size_t cap) {
     if (!term || !*term) return 0;
     return strout::put("https://example.org/search?q=" + urlenc::query(term), out, cap);
 }
+
+// Optional. Runs once, after the modules this one depends on. Return 0 when ready; anything else and it is not used.
+int init() { return 0; }
+// Optional. Runs at exit. A non-zero result is written to the log.
+int shutdown() { return 0; }
+
+// Optional. name, flags, lowest and highest module_version (0 = no limit). Without EPUBR_DEP_OPTIONAL the module is
+// only used if the other one starts.
+const EpubrModuleDep DEPS[] = {{"search_google", EPUBR_DEP_OPTIONAL, 1, 0}};
 
 const EpubrSearchApi API = {
     sizeof(EpubrSearchApi),     // every table starts with its own size
@@ -185,7 +200,10 @@ const EpubrModuleInfo INFO = {
     EPUBR_KIND_SEARCH,
     EPUBR_VERSION,              // the program version this was built with
     &API,
-    nullptr};                   // optional shutdown function
+    nullptr,                    // shutdown without a result (not needed here)
+    init,
+    shutdown,                   // shutdown_checked
+    DEPS, 1};                   // dependencies and how many; nullptr, 0 for none
 
 }  // namespace
 
@@ -195,19 +213,18 @@ EPUBR_MODULE_ENTRY(search_example)(const EpubrHostApi* host) {
 }
 ```
 
-2. **Build:** `make`. The folder is found automatically; `modules/epubr_search_example.so` (`.dll`) appears.
-3. **Check:** `./epubr --modules-info` lists it. In **Settings → Search online** the button now also offers "Example site".
-   Select a word in a book, right-click, *Search online* (or `Ctrl+D`).
-4. **Test:** `make test` includes the search modules. Add a few lines to `tests/v14/test_modules.cpp` that check your addresses.
+2. **Build:** `make`. The folder is found automatically; `modules/epubr_search_example.so` (`.dll`) appears and is recorded
+   in `modules/epubr.manifest`, so your own build does not ask for approval.
+3. **Check:** `./epubr --modules-info` lists it, with `shipped`. **Settings → Search online** now also offers "Example site".
+4. **Give it to someone else:** they copy the file into their `modules/` folder and approve it when epubr asks.
 
-That is the whole procedure; there is no registration step. `EPUBR_MODULE_ENTRY` also registers the module in a single-executable
-build, which is why nothing lists the module anywhere.
+There is no registration step. `EPUBR_MODULE_ENTRY` also registers the module in a single-executable build.
 
 ### What every module has
 
 * **One entry function**, `EPUBR_MODULE_ENTRY(<name>)`, which returns a pointer to a descriptor that stays valid until the process ends.
 * **A descriptor** (`EpubrModuleInfo`): sizes, `abi_major`/`abi_minor`, your `module_version`, `name`, `kind`, `build` (use `EPUBR_VERSION`),
-  the table pointer and an optional `shutdown`.
+  the table pointer, then optionally `shutdown`, `init`, `shutdown_checked`, `deps`, `n_deps`.
 * **A function table** for its kind (see the header `include/epubr/mod_<kind>.h`). Fill **every** function: the loader refuses a table with a
   missing required function.
 * The **host API** you get in the entry call: `log`, `log_once`, `crumb` (breadcrumbs for crash reports), `debug_enabled`, `setting` (read a
@@ -254,7 +271,7 @@ must work), `export_to`, `find_ids_by_hash` and a few more. `modules_src/store_s
 `open_url`, path primitives (`repair_path`, `path_key`, `absolute_path`, `fopen_read`, `getenv_utf8`, `command_line`, `exe_dir`), folders
 (`config_dir`, `home_dir`, `system_font_dirs`), `local_time` and `install_crash_handler`. Copy `modules_src/platform_linux/` to
 `modules_src/platform_<os>/`, replace the bodies and add a `module.mk` with `MOD_OS := <OS>`. `platform_null` is a platform that does nothing
-visible, used by the tests (`make modules/epubr_platform_null.so`, then `EPUBR_PLATFORM=null`).
+visible, used by the tests (`make epubr_platform_null.so`, then `EPUBR_PLATFORM=null`).
 
 ### Modules in other languages
 
@@ -271,6 +288,9 @@ rules above. The helper macros in this page are only conveniences for C++.
   keeps working; a module built for a newer minor version than the program simply has fields the program ignores.
 * The descriptor's `build` string is compared with the program's version for modules from the `user` and `system` folders (see above).
 * The one place that holds the version is `include/epubr/version.h`.
+
+* Module interface 1.1 appended `init`, `shutdown_checked`, `deps`, `n_deps` to the descriptor and `module_warning`, `confirm`
+  to the platform table. 1.0 modules still load. A platform module without the two dialog functions cannot approve anything.
 
 ## Testing and debugging
 
@@ -291,7 +311,8 @@ Common problems:
 
 | Symptom | Cause |
 |---|---|
-| "required modules are missing" at start | the `modules` folder is not next to the program, or a required kind has no loadable module. The message lists every folder searched |
+| "files it needs are missing" at start | a core library next to the program is missing or not approved: repair or reinstall. The message lists every folder searched |
+| "it needs your approval" | the file is not in `epubr.manifest` or has changed |
 | a `note:` says a file "is shadowed by" another | an earlier folder had a file with the same name (see the order above) |
 | "built for epubr X, this program is Y" | an old module in the user or system folder; reinstall or remove it |
 | "interface table is N bytes, at least M required" | the module was built against different headers, or it did not set `struct_size` |
@@ -302,16 +323,16 @@ Common problems:
 
 ## Installing and shipping
 
-You normally do not have to do anything: the release scripts ask the makefile which modules a normal build produces
-(`make print-modules`) and package exactly those.
+The release scripts ask the makefile what a normal build produces (`make print-modules`, `make print-core`) and package
+exactly that: core libraries next to the program, the rest in `modules/`, each folder with its `epubr.manifest`.
 
-* **Windows MSI / portable ZIP:** `modules\*.dll` next to `epubr.exe` (the MSI's module component list is generated from the staged files).
-* **Linux tarball / ZIP:** `modules/` next to `epubr`; `install.sh` puts it in `~/.local/share/epubr/modules` (or `/usr/local/share/epubr/modules` as root).
-* **`.deb`:** `/usr/share/epubr/modules`, found through the `/usr/bin/epubr` symlink (the program resolves its own real path).
-* **AppImage:** `usr/bin/modules` inside the image.
+* **Windows MSI / portable ZIP:** next to `epubr.exe`.
+* **Linux tarball / ZIP:** next to `epubr`; `install.sh` installs into `~/.local/share/epubr` (or `/usr/local/share/epubr`).
+* **`.deb`:** `/usr/share/epubr`. **AppImage:** `usr/bin` inside the image.
 
-To add a module for yourself without rebuilding anything, drop the `.dll`/`.so` into `modules/` next to the program, or - for a search or format
-module - into your user modules folder after creating `allow_user_modules`.
+**Rolling back (Windows).** From 14.6.0 on, running an installer older than the installed version offers to roll back. In a
+quiet install pass `ALLOWROLLBACK=1`. Installers released before 14.6.0 cannot do this: uninstall first (your library is
+kept), then run the older installer.
 
 ## Questions
 
